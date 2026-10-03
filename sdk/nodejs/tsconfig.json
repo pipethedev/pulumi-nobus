@@ -1,0 +1,40 @@
+{
+    "compilerOptions": {
+        "outDir": "bin",
+        "target": "es2016",
+        "module": "commonjs",
+        "moduleResolution": "node",
+        "declaration": true,
+        "sourceMap": true,
+        "stripInternal": true,
+        "experimentalDecorators": true,
+        "noFallthroughCasesInSwitch": true,
+        "forceConsistentCasingInFileNames": true,
+        "strict": true
+    },
+    "files": [
+        "config/index.ts",
+        "config/vars.ts",
+        "constants.ts",
+        "floatingIp.ts",
+        "getAvailabilityZones.ts",
+        "getFlavor.ts",
+        "getImage.ts",
+        "getProject.ts",
+        "index.ts",
+        "instance.ts",
+        "keyPair.ts",
+        "network.ts",
+        "port.ts",
+        "provider.ts",
+        "router.ts",
+        "securityGroup.ts",
+        "securityGroupRule.ts",
+        "subnet.ts",
+        "utilities.ts",
+        "volume.ts",
+        "volumeAttachment.ts",
+        "volumeBackup.ts",
+        "volumeSnapshot.ts"
+    ]
+}

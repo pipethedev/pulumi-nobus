@@ -1,0 +1,6 @@
+name: nobus-basic-py
+runtime:
+  name: python
+  options:
+    virtualenv: venv
+description: Basic Nobus Pulumi example (Python)

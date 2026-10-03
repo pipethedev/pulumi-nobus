@@ -1,0 +1,14 @@
+{
+    "name": "nobus-basic-ts",
+    "version": "0.1.0",
+    "private": true,
+    "main": "index.ts",
+    "dependencies": {
+        "@brimble/nobus": "file:../../../sdk/nodejs/bin",
+        "@pulumi/pulumi": "^3.136.0"
+    },
+    "devDependencies": {
+        "@types/node": "^18",
+        "typescript": "^5.4.0"
+    }
+}

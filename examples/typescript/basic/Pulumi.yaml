@@ -1,0 +1,6 @@
+name: nobus-basic-ts
+runtime:
+  name: nodejs
+  options:
+    typescript: true
+description: Basic Nobus Pulumi example (TypeScript)

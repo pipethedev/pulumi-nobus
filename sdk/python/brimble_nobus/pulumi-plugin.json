@@ -1,0 +1,6 @@
+{
+  "resource": true,
+  "name": "nobus",
+  "version": "0.1.0",
+  "server": "github://api.github.com/brimble/pulumi-nobus"
+}
