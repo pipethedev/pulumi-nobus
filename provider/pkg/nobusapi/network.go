@@ -186,7 +186,22 @@ type PortUpdate struct {
 }
 
 type RouterWrite struct {
-	Name         string `json:"name,omitempty"`
+	Name                string         `json:"name,omitempty"`
+	Description         string         `json:"description,omitempty"`
+	AdminStateUp        *bool          `json:"admin_state_up,omitempty"`
+	ExternalGatewayInfo *RouterGateway `json:"external_gateway_info,omitempty"`
+}
+
+// RouterGateway connects a router to an external network for outbound traffic.
+type RouterGateway struct {
+	NetworkID  string `json:"network_id"`
+	EnableSNAT *bool  `json:"enable_snat,omitempty"`
+}
+
+// NetworkCreate is the body of POST /api/v3/network/only (a network without
+// subnet or router).
+type NetworkCreate struct {
+	Name         string `json:"name"`
 	Description  string `json:"description,omitempty"`
 	AdminStateUp *bool  `json:"admin_state_up,omitempty"`
 }
@@ -233,6 +248,37 @@ func (c *Client) CreateNetworkBundle(ctx context.Context, req CreateNetworkReque
 		return nil, fmt.Errorf("create network: %w", ErrMissingID)
 	}
 	return &resp.Data, nil
+}
+
+// CreateNetwork creates only the network. Use CreateSubnet, CreateRouter and
+// AddRouterInterface for the rest of the setup.
+func (c *Client) CreateNetwork(ctx context.Context, projectID, availabilityZone string, network NetworkCreate) (*Network, error) {
+	body := struct {
+		ProjectID        string        `json:"project_id"`
+		AvailabilityZone string        `json:"availability_zone"`
+		Network          NetworkCreate `json:"network"`
+	}{
+		ProjectID:        projectID,
+		AvailabilityZone: availabilityZone,
+		Network:          network,
+	}
+	return callResource[Network](ctx, c, http.MethodPost, "/api/v3/network/only", nil, body, "network")
+}
+
+// AddRouterInterface connects a router to a subnet.
+func (c *Client) AddRouterInterface(ctx context.Context, projectID, availabilityZone, routerID, subnetID string) error {
+	q := projectQuery(projectID, availabilityZone)
+	q.Set("router_id", routerID)
+	q.Set("subnet_id", subnetID)
+	return c.do(ctx, http.MethodPost, "/api/v3/network/router/add-interface", q, nil, nil)
+}
+
+// RemoveRouterInterface disconnects a router from a subnet.
+func (c *Client) RemoveRouterInterface(ctx context.Context, projectID, availabilityZone, routerID, subnetID string) error {
+	q := projectQuery(projectID, availabilityZone)
+	q.Set("router_id", routerID)
+	q.Set("subnet_id", subnetID)
+	return c.do(ctx, http.MethodDelete, "/api/v3/network/router/remove-interface", q, nil, nil)
 }
 
 func (c *Client) GetNetwork(ctx context.Context, projectID, availabilityZone, networkID string) (*Network, error) {
