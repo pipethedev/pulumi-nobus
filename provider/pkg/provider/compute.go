@@ -157,7 +157,7 @@ type InstanceState struct {
 	PrivateIPv4   string   `pulumi:"privateIpv4"`
 	PublicIPv4    string   `pulumi:"publicIpv4"`
 	IPv4Addresses []string `pulumi:"ipv4Addresses"`
-	IPv6Addresses []string `pulumi:"ipv6Addresses"`
+	IPv6Addresses []string `pulumi:"ipv6Addresses,optional"`
 	Networks      []string `pulumi:"networks"`
 }
 

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
+	"time"
 )
 
 // ErrMissingID reports a successful create whose response carried no resource
@@ -465,7 +467,22 @@ func (c *Client) UpdateSecurityGroup(ctx context.Context, projectID, availabilit
 func (c *Client) DeleteSecurityGroup(ctx context.Context, projectID, availabilityZone, securityGroupID string) error {
 	q := projectQuery(projectID, availabilityZone)
 	q.Set("security_group_id", securityGroupID)
-	return c.do(ctx, http.MethodDelete, "/api/v3/network/security-group", q, nil, nil)
+	// Nobus releases a deleted VM's ports a few seconds after the VM, and until
+	// then reports its security groups as "in use". Wait that out (bounded).
+	const attempts = 60
+	for attempt := 1; ; attempt++ {
+		err := c.do(ctx, http.MethodDelete, "/api/v3/network/security-group", q, nil, nil)
+		if err == nil || attempt == attempts || !strings.Contains(strings.ToLower(err.Error()), "in use") {
+			return err
+		}
+		timer := time.NewTimer(c.poll)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return err
+		case <-timer.C:
+		}
+	}
 }
 
 func (c *Client) CreateSecurityGroupRule(ctx context.Context, projectID, availabilityZone string, rule SecurityGroupRuleCreate) (*SecurityGroupRule, error) {

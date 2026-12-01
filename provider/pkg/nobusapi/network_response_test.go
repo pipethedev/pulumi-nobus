@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/brimble/pulumi-nobus/provider/pkg/nobusapi"
@@ -122,6 +123,41 @@ func TestFlatNetworkingResponseStillDecodes(t *testing.T) {
 	}
 	if got.ID != "sg-flat" {
 		t.Fatalf("got = %#v", got)
+	}
+}
+
+func TestSecurityGroupDeleteWaitsWhileInUse(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) <= 2 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"message": "Unable to Delete Security Group: Security Group sg-1 in use."}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"status": true, "data": {}}`))
+	}))
+	t.Cleanup(server.Close)
+	if err := testClient(t, server.URL).DeleteSecurityGroup(context.Background(), "p", "z", "sg-1"); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("calls = %d, want 3", calls.Load())
+	}
+}
+
+func TestSecurityGroupDeleteDoesNotRetryOtherErrors(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"message": "Invalid input"}`))
+	}))
+	t.Cleanup(server.Close)
+	if err := testClient(t, server.URL).DeleteSecurityGroup(context.Background(), "p", "z", "sg-1"); err == nil {
+		t.Fatal("want error")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("calls = %d, want 1", calls.Load())
 	}
 }
 
