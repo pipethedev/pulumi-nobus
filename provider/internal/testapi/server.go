@@ -386,7 +386,7 @@ func (m *Mock) serve(w http.ResponseWriter, r *http.Request) {
 			WriteJSON(m.t, w, 404, map[string]any{"message": "not found"})
 			return
 		}
-		WriteJSON(m.t, w, 200, OkData(item))
+		WriteJSON(m.t, w, 200, OkData(map[string]any{"network": item}))
 	case r.URL.Path == "/api/v3/network/" && r.Method == http.MethodPut:
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
@@ -397,7 +397,7 @@ func (m *Mock) serve(w http.ResponseWriter, r *http.Request) {
 				item[k] = v
 			}
 		}
-		WriteJSON(m.t, w, 200, OkData(item))
+		WriteJSON(m.t, w, 200, OkData(map[string]any{"network": item}))
 	case r.URL.Path == "/api/v3/network/" && r.Method == http.MethodDelete:
 		delete(m.networks, r.URL.Query().Get("network_id"))
 		w.WriteHeader(204)
@@ -456,7 +456,7 @@ func (m *Mock) handleGenericCRUD(w http.ResponseWriter, r *http.Request, wrapKey
 		if id, _ := item["id"].(string); id != "" {
 			store[id] = item
 		}
-		WriteJSON(m.t, w, 200, OkData(item))
+		WriteJSON(m.t, w, 200, OkData(map[string]any{wrapKey: item}))
 	case http.MethodGet:
 		id := r.URL.Query().Get(idQuery)
 		// Accept both spellings of the security group ID query parameter.
@@ -468,7 +468,7 @@ func (m *Mock) handleGenericCRUD(w http.ResponseWriter, r *http.Request, wrapKey
 			WriteJSON(m.t, w, 404, map[string]any{"message": id + " not found"})
 			return
 		}
-		WriteJSON(m.t, w, 200, OkData(item))
+		WriteJSON(m.t, w, 200, OkData(map[string]any{wrapKey: item}))
 	case http.MethodPut:
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
@@ -496,7 +496,7 @@ func (m *Mock) handleGenericCRUD(w http.ResponseWriter, r *http.Request, wrapKey
 				item[k] = v
 			}
 		}
-		WriteJSON(m.t, w, 200, OkData(item))
+		WriteJSON(m.t, w, 200, OkData(map[string]any{wrapKey: item}))
 	case http.MethodDelete:
 		id := r.URL.Query().Get(idQuery)
 		delete(store, id)
