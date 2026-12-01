@@ -67,26 +67,57 @@ func (*Network) Create(ctx context.Context, name string, input NetworkArgs, prev
 	if preview {
 		return ScopedID(az, projectID, name), state, nil
 	}
-	created, err := cfg.Client().CreateNetworkBundle(ctx, nobusapi.CreateNetworkRequest{
-		ProjectID:         projectID,
-		AvailabilityZone:  az,
-		NetworkName:       input.NetworkName,
-		SubnetCIDR:        input.SubnetCIDR,
-		RouterName:        input.RouterName,
-		ExternalNetworkID: BareResourceID(input.ExternalNetworkID),
-		DNSNameservers:    input.DNSNameservers,
-		EnableSNAT:        input.EnableSNAT,
+	// Build the bundle step by step. POST /api/v3/network/ (the one-call bundle)
+	// fails server-side, and separate calls let a partial failure stay tracked.
+	client := cfg.Client()
+	net, err := client.CreateNetwork(ctx, projectID, az, nobusapi.NetworkCreate{
+		Name:         input.NetworkName,
+		Description:  input.Description,
+		AdminStateUp: input.AdminStateUp,
 	})
 	if err != nil {
 		return "", NetworkState{}, err
 	}
-	state.SubnetID = created.SubnetID
-	state.RouterID = created.RouterID
-	net, err := cfg.Client().GetNetwork(ctx, projectID, az, created.NetworkID)
-	if err != nil {
-		return ScopedID(az, projectID, created.NetworkID), state, initFailed(fmt.Errorf("read network %s: %w", created.NetworkID, err))
+	id := ScopedID(az, projectID, net.ID)
+	state = enrichNetworkState(state, net)
+	// After the network exists, return its ID with whatever was created so far:
+	// Pulumi keeps tracking it and Delete removes the router and subnet too.
+	partial := func(step string, err error) (string, NetworkState, error) {
+		return id, state, initFailed(fmt.Errorf("%s for network %s: %w", step, net.ID, err))
 	}
-	return ScopedID(az, projectID, created.NetworkID), enrichNetworkState(state, net), nil
+	subnet, err := client.CreateSubnet(ctx, projectID, az, nobusapi.SubnetCreate{
+		NetworkID:      net.ID,
+		CIDR:           input.SubnetCIDR,
+		IPVersion:      4,
+		Name:           input.NetworkName + "-subnet",
+		DNSNameservers: input.DNSNameservers,
+	})
+	if err != nil {
+		return partial("create subnet", err)
+	}
+	state.SubnetID = subnet.ID
+	router := nobusapi.RouterWrite{Name: input.RouterName}
+	if external := BareResourceID(input.ExternalNetworkID); external != "" {
+		router.ExternalGatewayInfo = &nobusapi.RouterGateway{NetworkID: external}
+		// Nobus (OpenStack Neutron) lets only admins set enable_snat, and SNAT is
+		// on by default. Send it only to turn SNAT off.
+		if input.EnableSNAT != nil && !*input.EnableSNAT {
+			router.ExternalGatewayInfo.EnableSNAT = input.EnableSNAT
+		}
+	}
+	createdRouter, err := client.CreateRouter(ctx, projectID, az, router)
+	if err != nil {
+		return partial("create router", err)
+	}
+	state.RouterID = createdRouter.ID
+	if err := client.AddRouterInterface(ctx, projectID, az, createdRouter.ID, subnet.ID); err != nil {
+		return partial("connect router to subnet", err)
+	}
+	got, err := client.GetNetwork(ctx, projectID, az, net.ID)
+	if err != nil {
+		return partial("read network", err)
+	}
+	return id, enrichNetworkState(state, got), nil
 }
 
 func enrichNetworkState(state NetworkState, net *nobusapi.Network) NetworkState {
@@ -187,11 +218,32 @@ func (*Network) Delete(ctx context.Context, id string, state NetworkState) error
 	if err != nil {
 		return err
 	}
-	err = cfg.Client().DeleteNetwork(ctx, projectID, az, resourceID)
-	if errors.Is(err, nobusapi.ErrNotFound) {
-		return nil
+	client := cfg.Client()
+	gone := func(err error) error {
+		if errors.Is(err, nobusapi.ErrNotFound) {
+			return nil
+		}
+		return err
 	}
-	return err
+	// Reverse of Create: a network with a connected router or subnet can't be deleted.
+	if state.RouterID != "" {
+		routerID := BareResourceID(state.RouterID)
+		if state.SubnetID != "" {
+			// The interface may already be gone (or never attached). Deleting the
+			// router below fails if it is still attached, so that is the real check.
+			_ = client.RemoveRouterInterface(ctx, projectID, az, routerID, BareResourceID(state.SubnetID))
+		}
+		if err := gone(client.DeleteRouter(ctx, projectID, az, routerID)); err != nil {
+			return fmt.Errorf("delete router %s: %w", routerID, err)
+		}
+	}
+	if state.SubnetID != "" {
+		subnetID := BareResourceID(state.SubnetID)
+		if err := gone(client.DeleteSubnet(ctx, projectID, az, subnetID)); err != nil {
+			return fmt.Errorf("delete subnet %s: %w", subnetID, err)
+		}
+	}
+	return gone(client.DeleteNetwork(ctx, projectID, az, resourceID))
 }
 
 type Subnet struct{}

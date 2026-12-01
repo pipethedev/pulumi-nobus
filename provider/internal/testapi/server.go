@@ -43,6 +43,7 @@ type Mock struct {
 	sgs       map[string]map[string]any
 	sgRules   map[string]map[string]any
 	fips      map[string]map[string]any
+	ifaces    map[string]string // router ID -> connected subnet ID
 	flavors   []map[string]any
 	images    []map[string]any
 	projects  []map[string]any
@@ -69,6 +70,7 @@ func New(t *testing.T) *Mock {
 		sgs:       map[string]map[string]any{},
 		sgRules:   map[string]map[string]any{},
 		fips:      map[string]map[string]any{},
+		ifaces:    map[string]string{},
 		flavors: []map[string]any{
 			{"id": "fl-1", "name": "s1.small", "vcpus": 1, "ram": 1024, "disk": 20},
 			{"id": "fl-2", "name": "s1.medium", "vcpus": 2, "ram": 2048, "disk": 40},
@@ -101,6 +103,20 @@ func (m *Mock) SeedInstance(id string, item map[string]any) {
 		item["status"] = "ACTIVE"
 	}
 	m.instances[id] = item
+}
+
+// Router returns the stored router, including fields the client doesn't decode.
+func (m *Mock) Router(id string) map[string]any {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.routers[id]
+}
+
+// HasNetwork reports whether a network or subnet with this ID still exists.
+func (m *Mock) HasNetwork(id string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.networks[id] != nil || m.subnets[id] != nil
 }
 
 func (m *Mock) SeedVolume(id string, item map[string]any) {
@@ -368,6 +384,40 @@ func (m *Mock) serve(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/api/v3/volume/availability_zone/list":
 		WriteJSON(m.t, w, 200, OkData(map[string]any{"items": m.zones}))
 
+	case r.URL.Path == "/api/v3/network/only" && r.Method == http.MethodPost:
+		var body struct {
+			Network map[string]any `json:"network"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		nid := "net-1"
+		item := map[string]any{
+			"id": nid, "status": "ACTIVE", "admin_state_up": true, "mtu": 1500,
+			"shared": false, "port_security_enabled": true, "subnets": []string{},
+		}
+		for k, v := range body.Network {
+			item[k] = v
+		}
+		m.networks[nid] = item
+		WriteJSON(m.t, w, 200, OkData(map[string]any{"network": item}))
+	case r.URL.Path == "/api/v3/network/router/add-interface" && r.Method == http.MethodPost:
+		router, subnet := r.URL.Query().Get("router_id"), r.URL.Query().Get("subnet_id")
+		if m.routers[router] == nil || m.subnets[subnet] == nil {
+			WriteJSON(m.t, w, 404, map[string]any{"message": "router or subnet not found"})
+			return
+		}
+		m.ifaces[router] = subnet
+		WriteJSON(m.t, w, 200, OkData(map[string]any{}))
+	case r.URL.Path == "/api/v3/network/router/remove-interface" && r.Method == http.MethodDelete:
+		router := r.URL.Query().Get("router_id")
+		if m.ifaces[router] != r.URL.Query().Get("subnet_id") {
+			WriteJSON(m.t, w, 404, map[string]any{"message": "interface not found"})
+			return
+		}
+		delete(m.ifaces, router)
+		WriteJSON(m.t, w, 200, OkData(map[string]any{}))
+	case r.URL.Path == "/api/v3/network/router" && r.Method == http.MethodDelete && m.ifaces[r.URL.Query().Get("router_id")] != "":
+		// Like the real cloud, a router with a connected subnet can't be deleted.
+		WriteJSON(m.t, w, 409, map[string]any{"message": "router still has interfaces"})
 	case r.URL.Path == "/api/v3/network/" && r.Method == http.MethodPost:
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
@@ -386,7 +436,7 @@ func (m *Mock) serve(w http.ResponseWriter, r *http.Request) {
 			WriteJSON(m.t, w, 404, map[string]any{"message": "not found"})
 			return
 		}
-		WriteJSON(m.t, w, 200, OkData(item))
+		WriteJSON(m.t, w, 200, OkData(map[string]any{"network": item}))
 	case r.URL.Path == "/api/v3/network/" && r.Method == http.MethodPut:
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
@@ -397,9 +447,17 @@ func (m *Mock) serve(w http.ResponseWriter, r *http.Request) {
 				item[k] = v
 			}
 		}
-		WriteJSON(m.t, w, 200, OkData(item))
+		WriteJSON(m.t, w, 200, OkData(map[string]any{"network": item}))
 	case r.URL.Path == "/api/v3/network/" && r.Method == http.MethodDelete:
-		delete(m.networks, r.URL.Query().Get("network_id"))
+		nid := r.URL.Query().Get("network_id")
+		for _, subnet := range m.ifaces {
+			if sub := m.subnets[subnet]; sub != nil && sub["network_id"] == nid {
+				// A network whose subnet is still connected to a router is in use.
+				WriteJSON(m.t, w, 409, map[string]any{"message": "network in use"})
+				return
+			}
+		}
+		delete(m.networks, nid)
 		w.WriteHeader(204)
 
 	case strings.HasPrefix(r.URL.Path, "/api/v3/network/subnet"):
@@ -456,7 +514,7 @@ func (m *Mock) handleGenericCRUD(w http.ResponseWriter, r *http.Request, wrapKey
 		if id, _ := item["id"].(string); id != "" {
 			store[id] = item
 		}
-		WriteJSON(m.t, w, 200, OkData(item))
+		WriteJSON(m.t, w, 200, OkData(map[string]any{wrapKey: item}))
 	case http.MethodGet:
 		id := r.URL.Query().Get(idQuery)
 		// Accept both spellings of the security group ID query parameter.
@@ -468,7 +526,7 @@ func (m *Mock) handleGenericCRUD(w http.ResponseWriter, r *http.Request, wrapKey
 			WriteJSON(m.t, w, 404, map[string]any{"message": id + " not found"})
 			return
 		}
-		WriteJSON(m.t, w, 200, OkData(item))
+		WriteJSON(m.t, w, 200, OkData(map[string]any{wrapKey: item}))
 	case http.MethodPut:
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
@@ -496,7 +554,7 @@ func (m *Mock) handleGenericCRUD(w http.ResponseWriter, r *http.Request, wrapKey
 				item[k] = v
 			}
 		}
-		WriteJSON(m.t, w, 200, OkData(item))
+		WriteJSON(m.t, w, 200, OkData(map[string]any{wrapKey: item}))
 	case http.MethodDelete:
 		id := r.URL.Query().Get(idQuery)
 		delete(store, id)
