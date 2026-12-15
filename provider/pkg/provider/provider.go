@@ -41,6 +41,7 @@ func Provider() p.Provider {
 		},
 		Config: infer.Config[*Config](),
 		Resources: []infer.InferredResource{
+			infer.Resource[*InstanceFence, InstanceFenceArgs, InstanceFenceState](),
 			infer.Resource[*KeyPair, KeyPairArgs, KeyPairState](),
 			infer.Resource[*Instance, InstanceArgs, InstanceState](),
 			infer.Resource[*Volume, VolumeArgs, VolumeState](),
@@ -56,6 +57,7 @@ func Provider() p.Provider {
 			infer.Resource[*FloatingIp, FloatingIpArgs, FloatingIpState](),
 		},
 		Functions: []infer.InferredFunction{
+			infer.Function[*GetInstanceFence, GetInstanceFenceArgs, GetInstanceFenceResult](),
 			infer.Function[*GetFlavor, GetFlavorArgs, GetFlavorResult](),
 			infer.Function[*GetImage, GetImageArgs, GetImageResult](),
 			infer.Function[*GetProject, GetProjectArgs, GetProjectResult](),
