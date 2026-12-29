@@ -67,6 +67,10 @@ func (c *Client) DeleteKeyPair(ctx context.Context, projectID, availabilityZone,
 }
 
 type Instance struct {
+	// Nil means the endpoint did not expose lock state. Never infer a lock
+	// from a successful lock request or from an absent field.
+	Locked      *bool      `json:"locked"`
+	Deleted     bool       `json:"-"`
 	ID          string     `json:"id"`
 	Name        string     `json:"name"`
 	Status      string     `json:"status"`
