@@ -2,8 +2,52 @@ package nobusapi
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
+	"net/url"
+	"strings"
+	"time"
 )
+
+// ErrMissingID reports a successful create whose response carried no resource
+// ID. Saving such a resource would leave it untracked and impossible to delete.
+var ErrMissingID = errors.New("response has no resource id")
+
+// callResource decodes a networking response. Nobus wraps the object under a
+// resource key, for example {"data": {"security_group": {...}}}; a flat
+// {"data": {...}} is accepted as well. Creates must return an ID.
+func callResource[T any](ctx context.Context, c *Client, method, path string, query url.Values, body any, key string) (*T, error) {
+	var resp struct {
+		Data json.RawMessage `json:"data"`
+	}
+	if err := c.do(ctx, method, path, query, body, &resp); err != nil {
+		return nil, err
+	}
+	raw := resp.Data
+	var envelope map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return nil, fmt.Errorf("decode Nobus %s response: %w", key, errors.Join(ErrInvalid, err))
+	}
+	if inner, ok := envelope[key]; ok {
+		raw = inner
+	}
+	var out T
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("decode Nobus %s response: %w", key, errors.Join(ErrInvalid, err))
+	}
+	if method == http.MethodPost {
+		var identity struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(raw, &identity)
+		if identity.ID == "" {
+			return nil, fmt.Errorf("create %s: %w", key, ErrMissingID)
+		}
+	}
+	return &out, nil
+}
 
 type NetworkSetup struct {
 	NetworkID string `json:"network_id"`
@@ -144,7 +188,22 @@ type PortUpdate struct {
 }
 
 type RouterWrite struct {
-	Name         string `json:"name,omitempty"`
+	Name                string         `json:"name,omitempty"`
+	Description         string         `json:"description,omitempty"`
+	AdminStateUp        *bool          `json:"admin_state_up,omitempty"`
+	ExternalGatewayInfo *RouterGateway `json:"external_gateway_info,omitempty"`
+}
+
+// RouterGateway connects a router to an external network for outbound traffic.
+type RouterGateway struct {
+	NetworkID  string `json:"network_id"`
+	EnableSNAT *bool  `json:"enable_snat,omitempty"`
+}
+
+// NetworkCreate is the body of POST /api/v3/network/only (a network without
+// subnet or router).
+type NetworkCreate struct {
+	Name         string `json:"name"`
 	Description  string `json:"description,omitempty"`
 	AdminStateUp *bool  `json:"admin_state_up,omitempty"`
 }
@@ -187,20 +246,47 @@ func (c *Client) CreateNetworkBundle(ctx context.Context, req CreateNetworkReque
 	if err := c.do(ctx, http.MethodPost, "/api/v3/network/", nil, req, &resp); err != nil {
 		return nil, err
 	}
+	if resp.Data.NetworkID == "" {
+		return nil, fmt.Errorf("create network: %w", ErrMissingID)
+	}
 	return &resp.Data, nil
+}
+
+// CreateNetwork creates only the network. Use CreateSubnet, CreateRouter and
+// AddRouterInterface for the rest of the setup.
+func (c *Client) CreateNetwork(ctx context.Context, projectID, availabilityZone string, network NetworkCreate) (*Network, error) {
+	body := struct {
+		ProjectID        string        `json:"project_id"`
+		AvailabilityZone string        `json:"availability_zone"`
+		Network          NetworkCreate `json:"network"`
+	}{
+		ProjectID:        projectID,
+		AvailabilityZone: availabilityZone,
+		Network:          network,
+	}
+	return callResource[Network](ctx, c, http.MethodPost, "/api/v3/network/only", nil, body, "network")
+}
+
+// AddRouterInterface connects a router to a subnet.
+func (c *Client) AddRouterInterface(ctx context.Context, projectID, availabilityZone, routerID, subnetID string) error {
+	q := projectQuery(projectID, availabilityZone)
+	q.Set("router_id", routerID)
+	q.Set("subnet_id", subnetID)
+	return c.do(ctx, http.MethodPost, "/api/v3/network/router/add-interface", q, nil, nil)
+}
+
+// RemoveRouterInterface disconnects a router from a subnet.
+func (c *Client) RemoveRouterInterface(ctx context.Context, projectID, availabilityZone, routerID, subnetID string) error {
+	q := projectQuery(projectID, availabilityZone)
+	q.Set("router_id", routerID)
+	q.Set("subnet_id", subnetID)
+	return c.do(ctx, http.MethodDelete, "/api/v3/network/router/remove-interface", q, nil, nil)
 }
 
 func (c *Client) GetNetwork(ctx context.Context, projectID, availabilityZone, networkID string) (*Network, error) {
 	q := projectQuery(projectID, availabilityZone)
 	q.Set("network_id", networkID)
-	var resp struct {
-		Status bool    `json:"status"`
-		Data   Network `json:"data"`
-	}
-	if err := c.do(ctx, http.MethodGet, "/api/v3/network/", q, nil, &resp); err != nil {
-		return nil, err
-	}
-	return &resp.Data, nil
+	return callResource[Network](ctx, c, http.MethodGet, "/api/v3/network/", q, nil, "network")
 }
 
 func (c *Client) DeleteNetwork(ctx context.Context, projectID, availabilityZone, networkID string) error {
@@ -221,14 +307,7 @@ func (c *Client) UpdateNetwork(ctx context.Context, projectID, availabilityZone,
 		NetworkID:        networkID,
 		Network:          network,
 	}
-	var resp struct {
-		Status bool    `json:"status"`
-		Data   Network `json:"data"`
-	}
-	if err := c.do(ctx, http.MethodPut, "/api/v3/network/", nil, body, &resp); err != nil {
-		return nil, err
-	}
-	return &resp.Data, nil
+	return callResource[Network](ctx, c, http.MethodPut, "/api/v3/network/", nil, body, "network")
 }
 
 func (c *Client) CreateSubnet(ctx context.Context, projectID, availabilityZone string, subnet SubnetCreate) (*Subnet, error) {
@@ -241,27 +320,13 @@ func (c *Client) CreateSubnet(ctx context.Context, projectID, availabilityZone s
 		AvailabilityZone: availabilityZone,
 		Subnet:           subnet,
 	}
-	var resp struct {
-		Status bool   `json:"status"`
-		Data   Subnet `json:"data"`
-	}
-	if err := c.do(ctx, http.MethodPost, "/api/v3/network/subnet", nil, body, &resp); err != nil {
-		return nil, err
-	}
-	return &resp.Data, nil
+	return callResource[Subnet](ctx, c, http.MethodPost, "/api/v3/network/subnet", nil, body, "subnet")
 }
 
 func (c *Client) GetSubnet(ctx context.Context, projectID, availabilityZone, subnetID string) (*Subnet, error) {
 	q := projectQuery(projectID, availabilityZone)
 	q.Set("subnet_id", subnetID)
-	var resp struct {
-		Status bool   `json:"status"`
-		Data   Subnet `json:"data"`
-	}
-	if err := c.do(ctx, http.MethodGet, "/api/v3/network/subnet", q, nil, &resp); err != nil {
-		return nil, err
-	}
-	return &resp.Data, nil
+	return callResource[Subnet](ctx, c, http.MethodGet, "/api/v3/network/subnet", q, nil, "subnet")
 }
 
 func (c *Client) UpdateSubnet(ctx context.Context, projectID, availabilityZone, subnetID string, subnet SubnetUpdate) (*Subnet, error) {
@@ -276,14 +341,7 @@ func (c *Client) UpdateSubnet(ctx context.Context, projectID, availabilityZone, 
 		SubnetID:         subnetID,
 		Subnet:           subnet,
 	}
-	var resp struct {
-		Status bool   `json:"status"`
-		Data   Subnet `json:"data"`
-	}
-	if err := c.do(ctx, http.MethodPut, "/api/v3/network/subnet", nil, body, &resp); err != nil {
-		return nil, err
-	}
-	return &resp.Data, nil
+	return callResource[Subnet](ctx, c, http.MethodPut, "/api/v3/network/subnet", nil, body, "subnet")
 }
 
 func (c *Client) DeleteSubnet(ctx context.Context, projectID, availabilityZone, subnetID string) error {
@@ -302,27 +360,13 @@ func (c *Client) CreatePort(ctx context.Context, projectID, availabilityZone str
 		AvailabilityZone: availabilityZone,
 		Port:             port,
 	}
-	var resp struct {
-		Status bool `json:"status"`
-		Data   Port `json:"data"`
-	}
-	if err := c.do(ctx, http.MethodPost, "/api/v3/network/port", nil, body, &resp); err != nil {
-		return nil, err
-	}
-	return &resp.Data, nil
+	return callResource[Port](ctx, c, http.MethodPost, "/api/v3/network/port", nil, body, "port")
 }
 
 func (c *Client) GetPort(ctx context.Context, projectID, availabilityZone, portID string) (*Port, error) {
 	q := projectQuery(projectID, availabilityZone)
 	q.Set("port_id", portID)
-	var resp struct {
-		Status bool `json:"status"`
-		Data   Port `json:"data"`
-	}
-	if err := c.do(ctx, http.MethodGet, "/api/v3/network/port", q, nil, &resp); err != nil {
-		return nil, err
-	}
-	return &resp.Data, nil
+	return callResource[Port](ctx, c, http.MethodGet, "/api/v3/network/port", q, nil, "port")
 }
 
 func (c *Client) UpdatePort(ctx context.Context, projectID, availabilityZone, portID string, port PortUpdate) (*Port, error) {
@@ -337,14 +381,7 @@ func (c *Client) UpdatePort(ctx context.Context, projectID, availabilityZone, po
 		PortID:           portID,
 		Port:             port,
 	}
-	var resp struct {
-		Status bool `json:"status"`
-		Data   Port `json:"data"`
-	}
-	if err := c.do(ctx, http.MethodPut, "/api/v3/network/port", nil, body, &resp); err != nil {
-		return nil, err
-	}
-	return &resp.Data, nil
+	return callResource[Port](ctx, c, http.MethodPut, "/api/v3/network/port", nil, body, "port")
 }
 
 func (c *Client) DeletePort(ctx context.Context, projectID, availabilityZone, portID string) error {
@@ -363,27 +400,13 @@ func (c *Client) CreateRouter(ctx context.Context, projectID, availabilityZone s
 		AvailabilityZone: availabilityZone,
 		Router:           router,
 	}
-	var resp struct {
-		Status bool   `json:"status"`
-		Data   Router `json:"data"`
-	}
-	if err := c.do(ctx, http.MethodPost, "/api/v3/network/router", nil, body, &resp); err != nil {
-		return nil, err
-	}
-	return &resp.Data, nil
+	return callResource[Router](ctx, c, http.MethodPost, "/api/v3/network/router", nil, body, "router")
 }
 
 func (c *Client) GetRouter(ctx context.Context, projectID, availabilityZone, routerID string) (*Router, error) {
 	q := projectQuery(projectID, availabilityZone)
 	q.Set("router_id", routerID)
-	var resp struct {
-		Status bool   `json:"status"`
-		Data   Router `json:"data"`
-	}
-	if err := c.do(ctx, http.MethodGet, "/api/v3/network/router", q, nil, &resp); err != nil {
-		return nil, err
-	}
-	return &resp.Data, nil
+	return callResource[Router](ctx, c, http.MethodGet, "/api/v3/network/router", q, nil, "router")
 }
 
 func (c *Client) UpdateRouter(ctx context.Context, projectID, availabilityZone, routerID string, router RouterWrite) (*Router, error) {
@@ -398,14 +421,7 @@ func (c *Client) UpdateRouter(ctx context.Context, projectID, availabilityZone, 
 		RouterID:         routerID,
 		Router:           router,
 	}
-	var resp struct {
-		Status bool   `json:"status"`
-		Data   Router `json:"data"`
-	}
-	if err := c.do(ctx, http.MethodPut, "/api/v3/network/router", nil, body, &resp); err != nil {
-		return nil, err
-	}
-	return &resp.Data, nil
+	return callResource[Router](ctx, c, http.MethodPut, "/api/v3/network/router", nil, body, "router")
 }
 
 func (c *Client) DeleteRouter(ctx context.Context, projectID, availabilityZone, routerID string) error {
@@ -424,27 +440,13 @@ func (c *Client) CreateSecurityGroup(ctx context.Context, projectID, availabilit
 		AvailabilityZone: availabilityZone,
 		SecurityGroup:    securityGroup,
 	}
-	var resp struct {
-		Status bool          `json:"status"`
-		Data   SecurityGroup `json:"data"`
-	}
-	if err := c.do(ctx, http.MethodPost, "/api/v3/network/security-group", nil, body, &resp); err != nil {
-		return nil, err
-	}
-	return &resp.Data, nil
+	return callResource[SecurityGroup](ctx, c, http.MethodPost, "/api/v3/network/security-group", nil, body, "security_group")
 }
 
 func (c *Client) GetSecurityGroup(ctx context.Context, projectID, availabilityZone, securityGroupID string) (*SecurityGroup, error) {
 	q := projectQuery(projectID, availabilityZone)
 	q.Set("security_group_id", securityGroupID)
-	var resp struct {
-		Status bool          `json:"status"`
-		Data   SecurityGroup `json:"data"`
-	}
-	if err := c.do(ctx, http.MethodGet, "/api/v3/network/security-group", q, nil, &resp); err != nil {
-		return nil, err
-	}
-	return &resp.Data, nil
+	return callResource[SecurityGroup](ctx, c, http.MethodGet, "/api/v3/network/security-group", q, nil, "security_group")
 }
 
 func (c *Client) UpdateSecurityGroup(ctx context.Context, projectID, availabilityZone, securityGroupID string, securityGroup SecurityGroupWrite) (*SecurityGroup, error) {
@@ -459,20 +461,28 @@ func (c *Client) UpdateSecurityGroup(ctx context.Context, projectID, availabilit
 		SecurityGroupID:  securityGroupID,
 		SecurityGroup:    securityGroup,
 	}
-	var resp struct {
-		Status bool          `json:"status"`
-		Data   SecurityGroup `json:"data"`
-	}
-	if err := c.do(ctx, http.MethodPut, "/api/v3/network/security-group", nil, body, &resp); err != nil {
-		return nil, err
-	}
-	return &resp.Data, nil
+	return callResource[SecurityGroup](ctx, c, http.MethodPut, "/api/v3/network/security-group", nil, body, "security_group")
 }
 
 func (c *Client) DeleteSecurityGroup(ctx context.Context, projectID, availabilityZone, securityGroupID string) error {
 	q := projectQuery(projectID, availabilityZone)
 	q.Set("security_group_id", securityGroupID)
-	return c.do(ctx, http.MethodDelete, "/api/v3/network/security-group", q, nil, nil)
+	// Nobus releases a deleted VM's ports a few seconds after the VM, and until
+	// then reports its security groups as "in use". Wait that out (bounded).
+	const attempts = 60
+	for attempt := 1; ; attempt++ {
+		err := c.do(ctx, http.MethodDelete, "/api/v3/network/security-group", q, nil, nil)
+		if err == nil || attempt == attempts || !strings.Contains(strings.ToLower(err.Error()), "in use") {
+			return err
+		}
+		timer := time.NewTimer(c.poll)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return err
+		case <-timer.C:
+		}
+	}
 }
 
 func (c *Client) CreateSecurityGroupRule(ctx context.Context, projectID, availabilityZone string, rule SecurityGroupRuleCreate) (*SecurityGroupRule, error) {
@@ -485,27 +495,13 @@ func (c *Client) CreateSecurityGroupRule(ctx context.Context, projectID, availab
 		AvailabilityZone:  availabilityZone,
 		SecurityGroupRule: rule,
 	}
-	var resp struct {
-		Status bool              `json:"status"`
-		Data   SecurityGroupRule `json:"data"`
-	}
-	if err := c.do(ctx, http.MethodPost, "/api/v3/network/security-group-rule", nil, body, &resp); err != nil {
-		return nil, err
-	}
-	return &resp.Data, nil
+	return callResource[SecurityGroupRule](ctx, c, http.MethodPost, "/api/v3/network/security-group-rule", nil, body, "security_group_rule")
 }
 
 func (c *Client) GetSecurityGroupRule(ctx context.Context, projectID, availabilityZone, ruleID string) (*SecurityGroupRule, error) {
 	q := projectQuery(projectID, availabilityZone)
 	q.Set("security_group_rule_id", ruleID)
-	var resp struct {
-		Status bool              `json:"status"`
-		Data   SecurityGroupRule `json:"data"`
-	}
-	if err := c.do(ctx, http.MethodGet, "/api/v3/network/security-group-rule", q, nil, &resp); err != nil {
-		return nil, err
-	}
-	return &resp.Data, nil
+	return callResource[SecurityGroupRule](ctx, c, http.MethodGet, "/api/v3/network/security-group-rule", q, nil, "security_group_rule")
 }
 
 func (c *Client) DeleteSecurityGroupRule(ctx context.Context, projectID, availabilityZone, ruleID string) error {
@@ -524,27 +520,13 @@ func (c *Client) CreateFloatingIP(ctx context.Context, projectID, availabilityZo
 		AvailabilityZone: availabilityZone,
 		FloatingIP:       floatingIP,
 	}
-	var resp struct {
-		Status bool       `json:"status"`
-		Data   FloatingIP `json:"data"`
-	}
-	if err := c.do(ctx, http.MethodPost, "/api/v3/network/floating-ip", nil, body, &resp); err != nil {
-		return nil, err
-	}
-	return &resp.Data, nil
+	return callResource[FloatingIP](ctx, c, http.MethodPost, "/api/v3/network/floating-ip", nil, body, "floatingip")
 }
 
 func (c *Client) GetFloatingIP(ctx context.Context, projectID, availabilityZone, floatingIPID string) (*FloatingIP, error) {
 	q := projectQuery(projectID, availabilityZone)
 	q.Set("floating_ip_id", floatingIPID)
-	var resp struct {
-		Status bool       `json:"status"`
-		Data   FloatingIP `json:"data"`
-	}
-	if err := c.do(ctx, http.MethodGet, "/api/v3/network/floating-ip", q, nil, &resp); err != nil {
-		return nil, err
-	}
-	return &resp.Data, nil
+	return callResource[FloatingIP](ctx, c, http.MethodGet, "/api/v3/network/floating-ip", q, nil, "floatingip")
 }
 
 func (c *Client) UpdateFloatingIP(ctx context.Context, projectID, availabilityZone, floatingIPID string, floatingIP FloatingIPUpdate) (*FloatingIP, error) {
@@ -559,14 +541,7 @@ func (c *Client) UpdateFloatingIP(ctx context.Context, projectID, availabilityZo
 		FloatingIPID:     floatingIPID,
 		FloatingIP:       floatingIP,
 	}
-	var resp struct {
-		Status bool       `json:"status"`
-		Data   FloatingIP `json:"data"`
-	}
-	if err := c.do(ctx, http.MethodPut, "/api/v3/network/floating-ip", nil, body, &resp); err != nil {
-		return nil, err
-	}
-	return &resp.Data, nil
+	return callResource[FloatingIP](ctx, c, http.MethodPut, "/api/v3/network/floating-ip", nil, body, "floatingip")
 }
 
 func (c *Client) DeleteFloatingIP(ctx context.Context, projectID, availabilityZone, floatingIPID string) error {
